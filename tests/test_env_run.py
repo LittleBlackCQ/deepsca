@@ -13,18 +13,20 @@ def test_run_until_done():
     env = SCAEnv(aig, arisca=arisca)
     try:
         obs = env.observation
-        print(f"initial: step={obs.step} poly_size={obs.poly_size} frontier_size={len(obs.frontier)}")
+        print(f"initial: frontier_size={obs.frontier_size} nodes={obs.frontier[:obs.frontier_size]}")
 
+        done = False
         total_steps = 0
-        while not obs.done:
+        while not done:
             action = 0
             chosen = obs.frontier[action]
             print(f"step {total_steps}: action=0 -> node {chosen}")
 
-            obs, _, done, _, _ = env.step(action)
+            obs, reward, done, _, _ = env.step(action)
             total_steps += 1
 
-            print(f"  -> step={obs.step} poly_size={obs.poly_size} frontier={obs.frontier[:5]}{'...' if len(obs.frontier) > 5 else ''} done={done}")
+            valid = obs.frontier[:obs.frontier_size]
+            print(f"  -> frontier={valid} reward={reward:+.3f} done={done}")
 
         print(f"finished after {total_steps} steps")
     finally:

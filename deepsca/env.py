@@ -8,6 +8,7 @@ import subprocess
 import tempfile
 import threading
 import time
+import warnings
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -15,10 +16,16 @@ from typing import Any
 
 @dataclass(frozen=True)
 class Observation:
+    frontier: list[int]       # padded to max_frontier, 0 = padding
+    frontier_size: int = 0    # actual number of valid nodes
+
+
+@dataclass
+class _State:
+    """Internal full state from arisca, before padding."""
     step: int
-    poly_size: int
-    frontier: list[int]
-    done: bool = False
+    poly: int
+    frontier: list[int]       # raw, unpadded
 
 
 class SCAEnv:
@@ -27,6 +34,7 @@ class SCAEnv:
         aig_path: str | os.PathLike[str],
         *,
         arisca: str | os.PathLike[str] = "arisca",
+        max_frontier: int = 64,
         tmp_root: str | os.PathLike[str] | None = None,
         keep_tmp: bool = False,
         timeout: float = 30.0,
@@ -43,6 +51,7 @@ class SCAEnv:
             raise FileNotFoundError(self.aig_path)
 
         self.arisca = Path(arisca)
+        self.max_frontier = max_frontier
         self.keep_tmp = keep_tmp
         self.timeout = timeout
         self.extra_args = list(extra_args or [])
@@ -63,14 +72,9 @@ class SCAEnv:
         self._reader = threading.Thread(target=self._read_stderr, daemon=True)
         self._reader.start()
 
-        obs = self._wait_state()
+        self._state = self._wait_state()
         self.circuit_meta = self._read_meta()
-        self.obs = Observation(
-            step=obs.step,
-            poly_size=obs.poly_size,
-            frontier=list(obs.frontier),
-            done=obs.done,
-        )
+        self.obs = self._make_observation()
 
     @property
     def observation(self) -> Observation:
@@ -84,26 +88,31 @@ class SCAEnv:
         if self._proc is None or self._proc.stdin is None:
             raise RuntimeError("arisca is not running")
 
-        if action < 0 or action >= len(self.observation.frontier):
+        if action < 0 or action >= self.observation.frontier_size:
             raise IndexError(action)
+
+        prev_obs = self.observation
+        prev_state = self._state
 
         self._proc.stdin.write(f"{action}\n")
         self._proc.stdin.flush()
 
-        prev = self.observation
         try:
-            obs = self._wait_state()
+            self._state = self._wait_state()
+            done = False
         except StopIteration:
-            obs = Observation(prev.step, prev.poly_size, [], done=True)
+            done = True
 
-        self.obs = Observation(
-            step=obs.step,
-            poly_size=obs.poly_size,
-            frontier=list(obs.frontier),
-            done=obs.done,
-        )
-        return self.obs, 0.0, self.obs.done, False, {
-            "chosen_node": prev.frontier[action],
+        poly_old = prev_state.poly
+        poly_new = self._state.poly if not done else poly_old
+        if poly_old > 0 and poly_new > poly_old:
+            reward = -(poly_new - poly_old) / poly_old
+        else:
+            reward = 0.0
+
+        self.obs = self._make_observation()
+        return self.obs, reward, done, False, {
+            "chosen_node": prev_obs.frontier[action],
         }
 
     def close(self) -> None:
@@ -135,6 +144,10 @@ class SCAEnv:
     def __del__(self) -> None:
         if hasattr(self, "closed"):
             self.close()
+
+    def _make_observation(self) -> Observation:
+        frontier, fsize = self._pad_frontier(self._state.frontier)
+        return Observation(frontier=frontier, frontier_size=fsize)
 
     def _start(self) -> subprocess.Popen[str]:
         return subprocess.Popen(
@@ -180,22 +193,33 @@ class SCAEnv:
         if state.get("event") == "interactive_state":
             self._states.put(state)
 
-    def _wait_state(self) -> Observation:
+    def _wait_state(self) -> _State:
         end = time.monotonic() + self.timeout
         while self._proc is not None and self._proc.poll() is None:
             left = end - time.monotonic()
             if left <= 0:
                 raise TimeoutError(f"timeout waiting for arisca state: {self.stderr_path}")
             try:
-                state = self._states.get(timeout=min(0.1, left))
+                raw = self._states.get(timeout=min(0.1, left))
             except queue.Empty:
                 continue
-            return Observation(
-                step=int(state["step"]),
-                poly_size=int(state["poly_size"]),
-                frontier=[int(x) for x in state["frontier"]],
+            return _State(
+                step=int(raw["step"]),
+                poly=int(raw["poly_size"]),
+                frontier=[int(x) for x in raw["frontier"]],
             )
         raise StopIteration
+
+    def _pad_frontier(self, frontier: list[int]) -> tuple[list[int], int]:
+        n = len(frontier)
+        if n > self.max_frontier:
+            warnings.warn(
+                f"frontier size {n} exceeds max_frontier {self.max_frontier}, truncating"
+            )
+            frontier = frontier[:self.max_frontier]
+            n = self.max_frontier
+        padded = frontier + [0] * (self.max_frontier - n)
+        return padded, n
 
     def _read_meta(self) -> dict[str, Any]:
         if not self.meta_path.exists():
