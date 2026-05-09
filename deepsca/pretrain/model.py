@@ -62,34 +62,39 @@ class DeepGateEncoder(nn.Module):
         forward_level: torch.Tensor,       # [N]
     ) -> torch.Tensor:
         """Returns node embeddings [N, dim_hidden]."""
-        device = node_feat.device
         num_levels = int(forward_level.max().item()) + 1
         x = self.feat_proj(node_feat.float())                            # [N, d]
 
-        # valid parent masks
+        # precompute parent lookup with zero-vector fallback for PIs
         has_left = parent_left >= 0
         has_right = parent_right >= 0
+        z = x.new_zeros(1, x.shape[-1])                                  # single zero row
+        parent_left_safe = parent_left.clamp(min=0)
+        parent_right_safe = parent_right.clamp(min=0)
 
         for _ in range(self.num_rounds):
             for level in range(1, num_levels):
                 nodes = torch.where(forward_level == level)[0]
-                if not len(nodes):
+                K = len(nodes)
+                if K == 0:
                     continue
 
-                updates, indices = [], []
-                for n in nodes:
-                    n = n.item()
-                    left_emb = x[parent_left[n].item()] if has_left[n] else x.new_zeros(x.shape[-1])
-                    right_emb = x[parent_right[n].item()] if has_right[n] else x.new_zeros(x.shape[-1])
+                # [K, d] — pad parents that don't exist with zero row
+                left_emb = torch.where(
+                    has_left[nodes].unsqueeze(-1),
+                    x[parent_left_safe[nodes]],
+                    z,
+                )
+                right_emb = torch.where(
+                    has_right[nodes].unsqueeze(-1),
+                    x[parent_right_safe[nodes]],
+                    z,
+                )
 
-                    msg = self.aggr(torch.cat([left_emb, right_emb]))
-                    old = x[n]
-                    new = self.update(torch.cat([old, msg]))
-                    updates.append(self.ln(old + new))
-                    indices.append(n)
-
-                if updates:
-                    x[torch.tensor(indices, device=device)] = torch.stack(updates)
+                msg = self.aggr(torch.cat([left_emb, right_emb], dim=-1))  # [K, d]
+                old = x[nodes]                                               # [K, d]
+                new = self.update(torch.cat([old, msg], dim=-1))             # [K, d]
+                x[nodes] = self.ln(old + new)                                # residual
 
         return x
 

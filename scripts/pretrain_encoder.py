@@ -1,14 +1,13 @@
 """Pretrain DeepGateEncoder for circuit node embeddings.
 
 Env vars (override dataclass defaults):
-    PRETRAIN_DATA_DIR    path to circuit_meta JSON / AIGER files
-    PRETRAIN_CACHE_DIR   cache directory (default: system temp)
+    PRETRAIN_DATA_DIR    path to circuit source files (.json / .aig / .aag)
+    PRETRAIN_WORK_DIR    working directory for cache & checkpoints (cache/ best.pt last.pt)
     PRETRAIN_LOAD_WORKERS  number of parallel workers for loading (default: 1)
-    PRETRAIN_SAVE_PATH   output checkpoint path
     WANDB_MODE           set to "disabled" to skip wandb logging
 
 Usage:
-    PRETRAIN_DATA_DIR=./data PRETRAIN_SAVE_PATH=./encoder.pt \
+    PRETRAIN_DATA_DIR=./data PRETRAIN_WORK_DIR=./work \
         python scripts/pretrain_encoder.py
 """
 
@@ -17,7 +16,6 @@ from __future__ import annotations
 import hashlib
 import os
 import random
-import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -31,9 +29,8 @@ from deepsca.pretrain import DeepGateEncoder, PretrainHeads
 
 @dataclass
 class PretrainConfig:
-    data_dir: str = "pretrain/data"
-    cache_dir: str = ""
-    save_path: str = "pretrain/checkpoints/encoder.pt"
+    data_dir: str = "data"
+    work_dir: str = "pretrain"
     load_workers: int = 1
     epochs: int = 100
     batch_size: int = 8
@@ -95,19 +92,18 @@ def _process_one(src: str, cache: str, suffix: str) -> dict:
     return graph
 
 
-def load_data(data_dir: str, cache_dir: str = "", load_workers: int = 1) -> list[dict]:
-    """Recursively find .json / .aig / .aag files, convert via frontend.
-
-    Cache hits are loaded directly.  Misses are processed in parallel
-    (the reconvergence computation is CPU-bound).
+def load_data(data_dir: str, cache_dir: str, load_workers: int = 1) -> list[dict]:
+    """Recursively find .json / .aig / .aag files from data_dir,
+    cache processed graphs to cache_dir.
     """
     from concurrent.futures import ProcessPoolExecutor, as_completed
 
-    cache_root = Path(cache_dir) if cache_dir else Path(tempfile.gettempdir()) / 'deepsca_pretrain_cache'
+    data_root = Path(data_dir)
+    cache_root = Path(cache_dir)
     cache_root.mkdir(parents=True, exist_ok=True)
 
     paths: list[Path] = []
-    for p in Path(data_dir).rglob('*'):
+    for p in data_root.rglob('*'):
         if p.is_file() and p.suffix in SUFFIX_SET:
             paths.append(p)
 
@@ -148,88 +144,80 @@ def load_data(data_dir: str, cache_dir: str = "", load_workers: int = 1) -> list
                     tqdm.write(f'  skip {src}: {e}')
 
     if not graphs:
-        raise FileNotFoundError(f'no valid circuit files found in {data_dir}')
+        raise FileNotFoundError(f'no valid circuit files found in {data_root}')
     print(f'Loaded {len(graphs)} circuits ({len(hits)} cached, {len(misses)} processed)'
           + (f', skipped {skipped}' if skipped else ''))
     return graphs
 
 
 # ---------------------------------------------------------------------------
-# Batch collation
+# Training — gradient accumulation over individual circuits
 # ---------------------------------------------------------------------------
 
-def collate(batch: list[dict]) -> dict:
-    B = len(batch)
-    max_nodes = max(g['N'] for g in batch)
+def _forward_one(g: dict, encoder, head, loss_fn, device):
+    emb = encoder(
+        g['node_feat'].to(device),
+        g['parent_left'].to(device),
+        g['parent_right'].to(device),
+        g['forward_level'].to(device),
+    )
+    logits = head(emb).squeeze(-1)
+    target = g['is_rc'].to(device)
+    loss = loss_fn(logits, target)
+    pred = (logits > 0).float()
+    acc = (pred == target).float().mean()
+    return loss, acc
 
-    node_feat = torch.zeros(B, max_nodes, 3)
-    parent_left = torch.full((B, max_nodes), -1, dtype=torch.long)
-    parent_right = torch.full((B, max_nodes), -1, dtype=torch.long)
-    forward_level = torch.zeros(B, max_nodes, dtype=torch.long)
-    is_rc = torch.zeros(B, max_nodes, dtype=torch.float)
-    mask = torch.ones(B, max_nodes, dtype=torch.bool)
-
-    for b, g in enumerate(batch):
-        N = g['N']
-        node_feat[b, :N] = g['node_feat']
-        parent_left[b, :N] = g['parent_left']
-        parent_right[b, :N] = g['parent_right']
-        forward_level[b, :N] = g['forward_level']
-        is_rc[b, :N] = g['is_rc']
-        mask[b, :N] = False
-
-    return {
-        'node_feat': node_feat.view(-1, 3),
-        'parent_left': parent_left.view(-1),
-        'parent_right': parent_right.view(-1),
-        'forward_level': forward_level.view(-1),
-        'is_rc': is_rc.view(-1),
-        'mask': mask.view(-1),
-    }
-
-
-# ---------------------------------------------------------------------------
-# Training
-# ---------------------------------------------------------------------------
 
 def run_epoch(encoder, head, graphs, batch_size, loss_fn, optim, device, training=True):
     encoder.train(training); head.train(training)
-    total_loss = 0.0
+    total_loss, total_acc = 0.0, 0.0
 
-    it = range(0, len(graphs), batch_size)
-    if training:
-        it = tqdm(it, desc='train', leave=False, dynamic_ncols=True)
-
+    it = tqdm(range(0, len(graphs), batch_size), desc='train' if training else 'val',
+              leave=False, dynamic_ncols=True)
     with torch.set_grad_enabled(training):
         for i in it:
-            batch = collate(graphs[i:i + batch_size])
-
-            emb = encoder(
-                batch['node_feat'].to(device),
-                batch['parent_left'].to(device),
-                batch['parent_right'].to(device),
-                batch['forward_level'].to(device),
-            )
-            logits = head(emb)
-
-            target = batch['is_rc'].to(device)
-            mask = ~batch['mask'].to(device)
-            loss = loss_fn(logits[mask].squeeze(-1), target[mask])
+            batch = graphs[i:i + batch_size]
+            batch_loss, batch_acc, batch_nodes = 0.0, 0.0, 0
 
             if training:
-                optim.zero_grad()
-                loss.backward()
+                for g in batch:
+                    loss, acc = _forward_one(g, encoder, head, loss_fn, device)
+                    (loss / len(batch)).backward()
+                    batch_loss += loss.item()
+                    batch_acc += acc.item() * g['N']
+                    batch_nodes += g['N']
                 optim.step()
+                optim.zero_grad()
+                # per-batch metrics
+                batch_loss /= len(batch)
+                batch_acc /= max(batch_nodes, 1)
+                total_loss += batch_loss * len(batch)
+                total_acc += batch_acc * len(batch)
+                wandb.log({'train_loss': batch_loss})
+            else:
+                with torch.no_grad():
+                    for g in batch:
+                        loss, acc = _forward_one(g, encoder, head, loss_fn, device)
+                        batch_loss += loss.item()
+                        batch_acc += acc.item() * g['N']
+                        batch_nodes += g['N']
+                    batch_loss /= len(batch)
+                    batch_acc /= max(batch_nodes, 1)
+                    total_loss += batch_loss * len(batch)
+                    total_acc += batch_acc * len(batch)
 
-            total_loss += loss.item()
+            it.set_postfix(loss=f'{batch_loss:.3f}')
 
-    return total_loss / len(graphs)
+    n = len(graphs)
+    return total_loss / n, total_acc / n
 
 
 def train(cfg: PretrainConfig):
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
 
-    graphs = load_data(cfg.data_dir, cfg.cache_dir, cfg.load_workers)
+    cache_dir = os.path.join(cfg.work_dir, 'cache')
+    graphs = load_data(cfg.data_dir, cache_dir, cfg.load_workers)
     random.shuffle(graphs)
     split = max(1, int(len(graphs) * (1 - cfg.val_split)))
     train_set, val_set = graphs[:split], graphs[split:]
@@ -241,30 +229,55 @@ def train(cfg: PretrainConfig):
     )
     loss_fn = nn.BCEWithLogitsLoss()
 
+    # resume
+    run_id, start_epoch, best_val = None, 0, float('inf')
+    os.makedirs(cfg.work_dir, exist_ok=True)
+    last_path = os.path.join(cfg.work_dir, 'last.pt')
+    best_path = os.path.join(cfg.work_dir, 'best.pt')
+    if os.path.exists(last_path):
+        ckpt = torch.load(last_path, map_location=device, weights_only=False)
+        encoder.load_state_dict(ckpt['encoder'])
+        head.load_state_dict(ckpt['head'])
+        optim.load_state_dict(ckpt['optimizer'])
+        start_epoch = ckpt.get('epoch', 0) + 1
+        best_val = ckpt.get('best_val', float('inf'))
+        run_id = ckpt.get('run_id', None)
+        print(f'resumed epoch {start_epoch} (run_id={run_id})')
+
     wandb.init(
         project='deepsca-pretrain',
         config={f.name: getattr(cfg, f.name) for f in cfg.__dataclass_fields__.values()},
+        id=run_id,
+        resume='allow',
     )
-    wandb.watch(encoder, log='gradients', log_freq=50)
-
-    best_val = float('inf')
-    for epoch in (pbar := tqdm(range(cfg.epochs), desc='pretrain', dynamic_ncols=True)):
-        train_loss = run_epoch(encoder, head, train_set, cfg.batch_size, loss_fn, optim, device, training=True)
+    if run_id is None:
+        run_id = wandb.run.id
+    for epoch in (pbar := tqdm(range(start_epoch, cfg.epochs), desc='pretrain', dynamic_ncols=True)):
+        train_loss, _ = run_epoch(encoder, head, train_set, cfg.batch_size, loss_fn, optim, device, training=True)
         val_loss = float('inf')
+        val_acc = 0.0
         if val_set:
-            val_loss = run_epoch(encoder, head, val_set, cfg.batch_size, loss_fn, optim, device, training=False)
+            val_loss, val_acc = run_epoch(encoder, head, val_set, cfg.batch_size, loss_fn, optim, device, training=False)
 
-        wandb.log({'epoch': epoch, 'train_loss': train_loss, 'val_loss': val_loss})
+        wandb.log({'val_loss': val_loss, 'val_acc': val_acc})
+
+        torch.save({
+            'encoder': encoder.state_dict(),
+            'head': head.state_dict(),
+            'optimizer': optim.state_dict(),
+            'epoch': epoch,
+            'best_val': min(best_val, val_loss),
+            'run_id': run_id,
+        }, last_path)
 
         if val_loss < best_val:
             best_val = val_loss
-            os.makedirs(os.path.dirname(cfg.save_path) or '.', exist_ok=True)
-            torch.save(encoder.state_dict(), cfg.save_path)
+            torch.save(encoder.state_dict(), best_path)
 
-        pbar.set_postfix(train=f'{train_loss:.4f}', val=f'{val_loss:.4f}')
+        pbar.set_postfix(train=f'{train_loss:.3f}', val=f'{val_loss:.3f}')
 
     wandb.finish()
-    print(f'best val_loss={best_val:.4f}, saved to {cfg.save_path}')
+    print(f'best val_loss={best_val:.4f}, saved to {cfg.work_dir}/')
 
 
 def main():
