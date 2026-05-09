@@ -1,17 +1,23 @@
 [project]
 name = "deepsca"
 version = "0.1.0"
-description = "RL environment wrapper for arisca interactive reduction"
+description = "Reinforcement learning for symbolic computer algebra"
 readme = "README.md"
 requires-python = ">=3.10"
-dependencies = []
+dependencies = [
+    "torch>=2.0",
+    "numpy>=1.21",
+]
 
 [build-system]
 requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
-packages = ["deepsca"]
+packages = ["deepsca", "scripts"]
+
+[project.scripts]
+pretrain-encoder = "scripts.pretrain_encoder:main"
 
 [tool.uv]
 package = true
@@ -19,4 +25,6 @@ package = true
 [dependency-groups]
 dev = [
     "pytest>=9.0.3",
+    "tqdm>=4.67.3",
+    "wandb>=0.26.1",
 ]
