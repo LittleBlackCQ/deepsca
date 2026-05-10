@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import warnings
 import torch
 
 
@@ -11,10 +12,11 @@ def meta_to_graph(meta: dict) -> dict:
     nodes = meta['hypergraph']['nodes']
 
     net_driver = {ni: net['driver'] for ni, net in enumerate(nets)}
+    const_net_id = 0
 
     pi_net_to_idx = {}
     for ni, driver in net_driver.items():
-        if driver is None:
+        if ni != const_net_id and driver is None:
             pi_net_to_idx[ni] = len(pi_net_to_idx)
 
     node_feat, parent_left, parent_right = [], [], []
@@ -33,6 +35,12 @@ def meta_to_graph(meta: dict) -> dict:
         node_feat.append([1., float(neg_left), float(neg_right)])
 
         def driver_to_parent(net_id: int) -> int:
+            if net_id == const_net_id:
+                warnings.warn(
+                    f'skip circuit with const net input: node={ni}, net={net_id}',
+                    stacklevel=2,
+                )
+                raise ValueError(f'const net input is not supported: node={ni}, net={net_id}')
             d = net_driver[net_id]
             if d is None:
                 return pi_net_to_idx[net_id]
@@ -60,9 +68,9 @@ def aig_to_graph(path: str) -> dict:
     is_binary = header[0] == 'aig'
 
     if is_binary:
-        return _read_binary(data, pos, I, O, A, L)
+        return _read_binary(data, pos, I, O, A, L, path)
     else:
-        return _read_ascii(data, pos, I, O, A)
+        return _read_ascii(data, pos, I, O, A, path)
 
 
 # ---------------------------------------------------------------------------
@@ -80,7 +88,7 @@ def _read_delta(data: bytes, pos: int) -> tuple[int, int]:
         shift += 1
 
 
-def _read_binary(data: bytes, pos: int, I: int, O: int, A: int, L: int) -> dict:
+def _read_binary(data: bytes, pos: int, I: int, O: int, A: int, L: int, path: str) -> dict:
     node_feat, parent_left, parent_right = [], [], []
     # PIs are implicit in binary AIG: literals 2, 4, 6, ..., I*2
     for _ in range(I):
@@ -96,10 +104,14 @@ def _read_binary(data: bytes, pos: int, I: int, O: int, A: int, L: int) -> dict:
     expected_lhs = (I + L) * 2 + 2
 
     def lit_info(lit: int):
+        if lit in (0, 1):
+            warnings.warn(
+                f'skip AIG with const literal input: path={path}, literal={lit}',
+                stacklevel=2,
+            )
+            raise ValueError(f'const literal input is not supported: {lit}')
         idx = lit // 2 - 1
         neg = lit & 1
-        if idx < 0:
-            return 0, neg
         if idx < I:
             return idx, neg
         return I + (idx - I), neg
@@ -127,7 +139,7 @@ def _read_binary(data: bytes, pos: int, I: int, O: int, A: int, L: int) -> dict:
 # ASCII AAG
 # ---------------------------------------------------------------------------
 
-def _read_ascii(data: bytes, pos: int, I: int, O: int, A: int) -> dict:
+def _read_ascii(data: bytes, pos: int, I: int, O: int, A: int, path: str) -> dict:
     node_feat, parent_left, parent_right = [], [], []
     for _ in range(I):
         node_feat.append([0., 0., 0.])
@@ -138,10 +150,14 @@ def _read_ascii(data: bytes, pos: int, I: int, O: int, A: int) -> dict:
     it = iter(lines[I + O:])  # skip PI and PO literals
 
     def lit_info(lit: int):
+        if lit in (0, 1):
+            warnings.warn(
+                f'skip AAG with const literal input: path={path}, literal={lit}',
+                stacklevel=2,
+            )
+            raise ValueError(f'const literal input is not supported: {lit}')
         idx = lit // 2 - 1
         neg = lit & 1
-        if idx < 0:
-            return 0, neg
         if idx < I:
             return idx, neg
         return I + (idx - I), neg

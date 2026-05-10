@@ -165,52 +165,64 @@ def _forward_one(g: dict, encoder, head, loss_fn, device):
     target = g['is_rc'].to(device)
     loss = loss_fn(logits, target)
     pred = (logits > 0).float()
-    acc = (pred == target).float().mean()
-    return loss, acc
+    correct = (pred == target).sum()
+    return loss, correct, target.numel()
 
 
 def run_epoch(encoder, head, graphs, batch_size, loss_fn, optim, device, training=True):
     encoder.train(training); head.train(training)
-    total_loss, total_acc = 0.0, 0.0
+    total_loss, total_correct, total_nodes = 0.0, 0.0, 0
 
     it = tqdm(range(0, len(graphs), batch_size), desc='train' if training else 'val',
               leave=False, dynamic_ncols=True)
     with torch.set_grad_enabled(training):
         for i in it:
             batch = graphs[i:i + batch_size]
-            batch_loss, batch_acc, batch_nodes = 0.0, 0.0, 0
+            batch_loss, batch_correct = 0.0, 0.0
+            batch_nodes = sum(g['N'] for g in batch)
 
             if training:
-                for g in batch:
-                    loss, acc = _forward_one(g, encoder, head, loss_fn, device)
-                    (loss / len(batch)).backward()
-                    batch_loss += loss.item()
-                    batch_acc += acc.item() * g['N']
-                    batch_nodes += g['N']
-                optim.step()
                 optim.zero_grad()
+                for g in batch:
+                    loss, correct, _ = _forward_one(g, encoder, head, loss_fn, device)
+                    (loss / max(batch_nodes, 1)).backward()
+                    batch_loss += loss.item()
+                    batch_correct += correct.item()
+                optim.step()
                 # per-batch metrics
-                batch_loss /= len(batch)
-                batch_acc /= max(batch_nodes, 1)
-                total_loss += batch_loss * len(batch)
-                total_acc += batch_acc * len(batch)
+                batch_loss /= max(batch_nodes, 1)
+                batch_acc = batch_correct / max(batch_nodes, 1)
+                total_loss += batch_loss * batch_nodes
+                total_correct += batch_correct
+                total_nodes += batch_nodes
                 wandb.log({'train_loss': batch_loss})
             else:
                 with torch.no_grad():
                     for g in batch:
-                        loss, acc = _forward_one(g, encoder, head, loss_fn, device)
+                        loss, correct, _ = _forward_one(g, encoder, head, loss_fn, device)
                         batch_loss += loss.item()
-                        batch_acc += acc.item() * g['N']
-                        batch_nodes += g['N']
-                    batch_loss /= len(batch)
-                    batch_acc /= max(batch_nodes, 1)
-                    total_loss += batch_loss * len(batch)
-                    total_acc += batch_acc * len(batch)
+                        batch_correct += correct.item()
+                    batch_loss /= max(batch_nodes, 1)
+                    batch_acc = batch_correct / max(batch_nodes, 1)
+                    total_loss += batch_loss * batch_nodes
+                    total_correct += batch_correct
+                    total_nodes += batch_nodes
 
-            it.set_postfix(loss=f'{batch_loss:.3f}')
+            it.set_postfix(loss=f'{batch_loss:.3f}', acc=f'{batch_acc:.3f}')
 
-    n = len(graphs)
-    return total_loss / n, total_acc / n
+    return total_loss / max(total_nodes, 1), total_correct / max(total_nodes, 1)
+
+
+def split_train_val(graphs: list[dict], val_split: float) -> tuple[list[dict], list[dict]]:
+    if not 0.0 <= val_split < 1.0:
+        raise ValueError(f'val_split must be in [0, 1), got {val_split}')
+    if len(graphs) <= 1 or val_split == 0:
+        return graphs, []
+
+    val_count = max(1, round(len(graphs) * val_split))
+    val_count = min(val_count, len(graphs) - 1)
+    split = len(graphs) - val_count
+    return graphs[:split], graphs[split:]
 
 
 def train(cfg: PretrainConfig):
@@ -219,15 +231,15 @@ def train(cfg: PretrainConfig):
     cache_dir = os.path.join(cfg.work_dir, 'cache')
     graphs = load_data(cfg.data_dir, cache_dir, cfg.load_workers)
     random.shuffle(graphs)
-    split = max(1, int(len(graphs) * (1 - cfg.val_split)))
-    train_set, val_set = graphs[:split], graphs[split:]
+    train_set, val_set = split_train_val(graphs, cfg.val_split)
+    monitor_name = 'val_loss' if val_set else 'train_loss'
 
     encoder = DeepGateEncoder(cfg.dim_hidden, cfg.num_rounds, cfg.dropout).to(device)
     head = PretrainHeads(cfg.dim_hidden).to(device)
     optim = torch.optim.Adam(
         list(encoder.parameters()) + list(head.parameters()), lr=cfg.lr,
     )
-    loss_fn = nn.BCEWithLogitsLoss()
+    loss_fn = nn.BCEWithLogitsLoss(reduction='sum')
 
     # resume
     run_id, start_epoch, best_val = None, 0, float('inf')
@@ -254,30 +266,35 @@ def train(cfg: PretrainConfig):
         run_id = wandb.run.id
     for epoch in (pbar := tqdm(range(start_epoch, cfg.epochs), desc='pretrain', dynamic_ncols=True)):
         train_loss, _ = run_epoch(encoder, head, train_set, cfg.batch_size, loss_fn, optim, device, training=True)
-        val_loss = float('inf')
-        val_acc = 0.0
+        val_loss = None
+        val_acc = None
+        epoch_log = {'epoch': epoch}
         if val_set:
             val_loss, val_acc = run_epoch(encoder, head, val_set, cfg.batch_size, loss_fn, optim, device, training=False)
+            epoch_log.update({'val_loss': val_loss, 'val_acc': val_acc})
+        wandb.log(epoch_log)
 
-        wandb.log({'val_loss': val_loss, 'val_acc': val_acc})
+        monitor_loss = val_loss if val_loss is not None else train_loss
 
         torch.save({
             'encoder': encoder.state_dict(),
             'head': head.state_dict(),
             'optimizer': optim.state_dict(),
             'epoch': epoch,
-            'best_val': min(best_val, val_loss),
+            'best_val': min(best_val, monitor_loss),
+            'monitor_name': monitor_name,
             'run_id': run_id,
         }, last_path)
 
-        if val_loss < best_val:
-            best_val = val_loss
+        if monitor_loss < best_val:
+            best_val = monitor_loss
             torch.save(encoder.state_dict(), best_path)
 
-        pbar.set_postfix(train=f'{train_loss:.3f}', val=f'{val_loss:.3f}')
+        val_text = f'{val_loss:.3f}' if val_loss is not None else 'n/a'
+        pbar.set_postfix(train=f'{train_loss:.3f}', val=val_text)
 
     wandb.finish()
-    print(f'best val_loss={best_val:.4f}, saved to {cfg.work_dir}/')
+    print(f'best {monitor_name}={best_val:.4f}, saved to {cfg.work_dir}/')
 
 
 def main():
