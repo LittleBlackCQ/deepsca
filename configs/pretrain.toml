@@ -1,0 +1,10 @@
+data_dir = "data"
+work_dir = "pretrain"
+load_workers = 1
+epochs = 100
+batch_size = 8
+lr = 1e-4
+dim_hidden = 128
+num_rounds = 2
+dropout = 0.1
+val_split = 0.1

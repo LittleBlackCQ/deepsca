@@ -49,7 +49,12 @@ def meta_to_graph(meta: dict) -> dict:
         parent_left.append(driver_to_parent(left_net))
         parent_right.append(driver_to_parent(right_net))
 
-    return _build(node_feat, parent_left, parent_right)
+    graph = _build(node_feat, parent_left, parent_right)
+    graph['node_to_idx'] = torch.tensor(
+        [and_to_idx[i] for i in range(len(nodes))],
+        dtype=torch.long,
+    )
+    return graph
 
 
 def aig_to_graph(path: str) -> dict:
@@ -277,4 +282,5 @@ def _build(node_feat, parent_left, parent_right):
         'forward_level': forward_level,
         'is_rc': is_rc,
         'N': N,
+        'node_to_idx': torch.arange(N, dtype=torch.long),
     }

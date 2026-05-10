@@ -1,21 +1,16 @@
 """Pretrain DeepGateEncoder for circuit node embeddings.
 
-Env vars (override dataclass defaults):
-    PRETRAIN_DATA_DIR    path to circuit source files (.json / .aig / .aag)
-    PRETRAIN_WORK_DIR    working directory for cache & checkpoints (cache/ best.pt last.pt)
-    PRETRAIN_LOAD_WORKERS  number of parallel workers for loading (default: 1)
-    WANDB_MODE           set to "disabled" to skip wandb logging
-
 Usage:
-    PRETRAIN_DATA_DIR=./data PRETRAIN_WORK_DIR=./work \
-        python scripts/pretrain_encoder.py
+    uv run pretrain-encoder --config configs/pretrain.toml
 """
 
 from __future__ import annotations
 
+import argparse
 import hashlib
 import os
 import random
+import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -41,22 +36,10 @@ class PretrainConfig:
     val_split: float = 0.1
 
     @classmethod
-    def from_env(cls) -> PretrainConfig:
-        """Construct from environment variables, falling back to dataclass defaults."""
-        overrides = {}
-        for field in cls.__dataclass_fields__:
-            env_key = f"PRETRAIN_{field.upper()}"
-            if env_key not in os.environ:
-                continue
-            raw = os.environ[env_key]
-            default = cls.__dataclass_fields__[field].default
-            if isinstance(default, int):
-                overrides[field] = int(raw)
-            elif isinstance(default, float):
-                overrides[field] = float(raw)
-            else:
-                overrides[field] = raw
-        return cls(**overrides)
+    def from_toml(cls, path: str | Path) -> PretrainConfig:
+        with Path(path).open("rb") as f:
+            data = tomllib.load(f)
+        return cls(**data)
 
 
 # ---------------------------------------------------------------------------
@@ -298,7 +281,10 @@ def train(cfg: PretrainConfig):
 
 
 def main():
-    cfg = PretrainConfig.from_env()
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--config", type=Path, default=Path("configs/pretrain.toml"))
+    args = parser.parse_args()
+    cfg = PretrainConfig.from_toml(args.config)
     train(cfg)
 
 
