@@ -49,11 +49,19 @@ def meta_to_graph(meta: dict) -> dict:
         parent_left.append(driver_to_parent(left_net))
         parent_right.append(driver_to_parent(right_net))
 
-    graph = _build(node_feat, parent_left, parent_right)
-    graph['node_to_idx'] = torch.tensor(
-        [and_to_idx[i] for i in range(len(nodes))],
-        dtype=torch.long,
+    max_net_id = max(
+        [const_net_id, *pi_net_to_idx.keys()]
+        + [out for node in nodes for out in node.get('outputs', [])]
     )
+    net_to_idx = [-1] * (max_net_id + 1)
+    for net_id, idx in pi_net_to_idx.items():
+        net_to_idx[net_id] = idx
+    for ni, node in enumerate(nodes):
+        for net_id in node.get('outputs', []):
+            net_to_idx[net_id] = and_to_idx[ni]
+
+    graph = _build(node_feat, parent_left, parent_right)
+    graph['node_to_idx'] = torch.tensor(net_to_idx, dtype=torch.long)
     return graph
 
 

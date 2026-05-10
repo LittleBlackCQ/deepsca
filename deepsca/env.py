@@ -29,6 +29,9 @@ class _State:
 
 
 class SCAEnv:
+    TERMINAL_SUCCESS_REWARD = 1.0
+    TERMINAL_FAILURE_REWARD = -10.0
+
     def __init__(
         self,
         aig_path: str | os.PathLike[str],
@@ -94,26 +97,48 @@ class SCAEnv:
         prev_obs = self.observation
         prev_state = self._state
 
-        self._proc.stdin.write(f"{action}\n")
-        self._proc.stdin.flush()
+        info: dict[str, Any] = {
+            "chosen_node": prev_obs.frontier[action],
+        }
+
+        try:
+            self._proc.stdin.write(f"{action}\n")
+            self._proc.stdin.flush()
+        except OSError:
+            done = True
+            reward = self.TERMINAL_FAILURE_REWARD
+            info.update(self._terminal_info("broken_pipe"))
+            return self.obs, reward, done, False, info
 
         try:
             self._state = self._wait_state()
             done = False
+        except TimeoutError:
+            done = True
+            reward = self.TERMINAL_FAILURE_REWARD
+            self._stop_process()
+            info.update(self._terminal_info("timeout"))
+            return self.obs, reward, done, False, info
         except StopIteration:
             done = True
 
-        poly_old = prev_state.poly
-        poly_new = self._state.poly if not done else poly_old
-        if poly_old > 0 and poly_new > poly_old:
-            reward = -(poly_new - poly_old) / poly_old
+        if done:
+            info.update(self._terminal_info("process_exit"))
+            reward = (
+                self.TERMINAL_SUCCESS_REWARD
+                if info["returncode"] == 0
+                else self.TERMINAL_FAILURE_REWARD
+            )
         else:
-            reward = 0.0
+            poly_old = prev_state.poly
+            poly_new = self._state.poly
+            if poly_old > 0 and poly_new > poly_old:
+                reward = -(poly_new - poly_old) / poly_old
+            else:
+                reward = 0.0
 
         self.obs = self._make_observation()
-        return self.obs, reward, done, False, {
-            "chosen_node": prev_obs.frontier[action],
-        }
+        return self.obs, reward, done, False, info
 
     def close(self) -> None:
         if self.closed:
@@ -121,12 +146,7 @@ class SCAEnv:
         self.closed = True
 
         if self._proc is not None and self._proc.poll() is None:
-            self._proc.terminate()
-            try:
-                self._proc.wait(timeout=2)
-            except subprocess.TimeoutExpired:
-                self._proc.kill()
-                self._proc.wait(timeout=2)
+            self._stop_process()
 
         if self._stdout is not None:
             self._stdout.close()
@@ -148,6 +168,24 @@ class SCAEnv:
     def _make_observation(self) -> Observation:
         frontier, fsize = self._pad_frontier(self._state.frontier)
         return Observation(frontier=frontier, frontier_size=fsize)
+
+    def _terminal_info(self, reason: str) -> dict[str, Any]:
+        return {
+            "termination_reason": reason,
+            "returncode": self._proc.poll() if self._proc is not None else None,
+            "stderr_path": str(self.stderr_path),
+            "stdout_path": str(self.stdout_path),
+        }
+
+    def _stop_process(self) -> None:
+        if self._proc is None or self._proc.poll() is not None:
+            return
+        self._proc.terminate()
+        try:
+            self._proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            self._proc.kill()
+            self._proc.wait(timeout=2)
 
     def _start(self) -> subprocess.Popen[str]:
         return subprocess.Popen(

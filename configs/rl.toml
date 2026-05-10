@@ -1,0 +1,27 @@
+aig = "examples/mul.aig"
+arisca = "arisca"
+pretrain_ckpt = "pretrain/best.pt"
+max_frontier = 64
+total_steps = 10000
+log_interval = 100
+wandb_project = "deepsca-rl"
+device = "auto"
+timeout = 30.0
+
+[ppo]
+lr = 3e-4
+gamma = 0.99
+gae_lambda = 0.95
+clip_coef = 0.2
+value_coef = 0.5
+entropy_coef = 0.01
+max_grad_norm = 0.5
+num_epochs = 4
+batch_size = 64
+num_steps = 128
+
+[model]
+embed_dim = 128
+num_heads = 4
+num_rounds = 2
+dropout = 0.1

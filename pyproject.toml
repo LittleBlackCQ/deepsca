@@ -18,6 +18,7 @@ packages = ["deepsca", "scripts"]
 
 [project.scripts]
 pretrain-encoder = "scripts.pretrain_encoder:main"
+train-rl = "scripts.train_rl:main"
 
 [tool.uv]
 package = true

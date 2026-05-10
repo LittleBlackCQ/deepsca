@@ -16,16 +16,36 @@ from deepsca import SCAEnv
 with SCAEnv("examples/mul.aig", arisca="/path/to/arisca") as env:
     print(env.circuit_meta)
     obs = env.observation
+    done = False
 
-    while not obs.done:
+    while not done:
         obs, reward, done, truncated, info = env.step(0)
 ```
 
 `SCAEnv` wraps arisca's interactive reduction mode — arisca exposes circuit
 nodes for node picking, deepsca feeds actions back and collects observations.
 
-## Run tests
+Terminal tool outcomes are folded back into the RL episode instead of crashing
+the training loop during `step()`:
+
+- timeout: `done=True`, reward `-10.0`
+- arisca exits with non-zero return code: `done=True`, reward `-10.0`
+- arisca exits successfully with return code `0`: `done=True`, reward `+1.0`
+
+The returned `info` includes `termination_reason`, `returncode`, `stderr_path`,
+and `stdout_path` for debugging terminal episodes.
+
+## Train
 
 ```bash
-ARISCA=/path/to/arisca AIG_PATH=examples/mul.aig uv run pytest tests/ -v -s
+uv run pretrain-encoder --config configs/pretrain.toml
+uv run train-rl --config configs/rl.toml
+```
+
+To disable wandb for a single run, set `WANDB_MODE=disabled` only on that
+command:
+
+```bash
+WANDB_MODE=disabled uv run train-rl --config configs/rl.toml
+WANDB_MODE=disabled uv run pretrain-encoder --config configs/pretrain.toml
 ```

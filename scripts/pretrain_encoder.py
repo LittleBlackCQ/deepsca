@@ -26,6 +26,8 @@ from deepsca.pretrain import DeepGateEncoder, PretrainHeads
 class PretrainConfig:
     data_dir: str = "data"
     work_dir: str = "pretrain"
+    wandb_project: str = "deepsca-pretrain"
+    device: str = "auto"
     load_workers: int = 1
     epochs: int = 100
     batch_size: int = 8
@@ -209,7 +211,11 @@ def split_train_val(graphs: list[dict], val_split: float) -> tuple[list[dict], l
 
 
 def train(cfg: PretrainConfig):
-    device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+    device = torch.device(
+        'cuda' if cfg.device == 'auto' and torch.cuda.is_available()
+        else 'cpu' if cfg.device == 'auto'
+        else cfg.device
+    )
 
     cache_dir = os.path.join(cfg.work_dir, 'cache')
     graphs = load_data(cfg.data_dir, cache_dir, cfg.load_workers)
@@ -240,7 +246,7 @@ def train(cfg: PretrainConfig):
         print(f'resumed epoch {start_epoch} (run_id={run_id})')
 
     wandb.init(
-        project='deepsca-pretrain',
+        project=cfg.wandb_project,
         config={f.name: getattr(cfg, f.name) for f in cfg.__dataclass_fields__.values()},
         id=run_id,
         resume='allow',
