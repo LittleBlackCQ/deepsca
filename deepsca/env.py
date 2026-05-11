@@ -29,7 +29,8 @@ class _State:
 
 
 class SCAEnv:
-    TERMINAL_SUCCESS_REWARD = 1.0
+    STEP_REWARD = 1
+    TERMINAL_SUCCESS_REWARD = 10.0
     TERMINAL_FAILURE_REWARD = -10.0
 
     def __init__(
@@ -99,6 +100,7 @@ class SCAEnv:
 
         info: dict[str, Any] = {
             "chosen_node": prev_obs.frontier[action],
+            "poly_size": prev_state.poly,
         }
 
         try:
@@ -106,7 +108,7 @@ class SCAEnv:
             self._proc.stdin.flush()
         except OSError:
             done = True
-            reward = self.TERMINAL_FAILURE_REWARD
+            reward = self.STEP_REWARD + self.TERMINAL_FAILURE_REWARD
             info.update(self._terminal_info("broken_pipe"))
             return self.obs, reward, done, False, info
 
@@ -115,7 +117,7 @@ class SCAEnv:
             done = False
         except TimeoutError:
             done = True
-            reward = self.TERMINAL_FAILURE_REWARD
+            reward = self.STEP_REWARD + self.TERMINAL_FAILURE_REWARD
             self._stop_process()
             info.update(self._terminal_info("timeout"))
             return self.obs, reward, done, False, info
@@ -124,20 +126,20 @@ class SCAEnv:
 
         if done:
             info.update(self._terminal_info("process_exit"))
-            reward = (
+            reward = self.STEP_REWARD + (
                 self.TERMINAL_SUCCESS_REWARD
                 if info["returncode"] == 0
                 else self.TERMINAL_FAILURE_REWARD
             )
         else:
+            reward = self.STEP_REWARD
             poly_old = prev_state.poly
             poly_new = self._state.poly
             if poly_old > 0 and poly_new > poly_old:
-                reward = -(poly_new - poly_old) / poly_old
-            else:
-                reward = 0.0
+                reward -= (poly_new - poly_old) / poly_old
 
         self.obs = self._make_observation()
+        info["poly_size"] = self._state.poly
         return self.obs, reward, done, False, info
 
     def close(self) -> None:

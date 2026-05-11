@@ -54,6 +54,56 @@ def load_config() -> RLConfig:
     return RLConfig.from_toml(args.config)
 
 
+def encode_frontier(obs, node_to_idx: torch.Tensor, device: torch.device) -> torch.Tensor:
+    frontier = torch.zeros(len(obs.frontier), dtype=torch.long, device=device)
+    raw_frontier = torch.tensor(obs.frontier[:obs.frontier_size], dtype=torch.long, device=device)
+    if raw_frontier.numel():
+        if raw_frontier.min() < 0 or raw_frontier.max() >= node_to_idx.numel():
+            raise IndexError("frontier contains node outside node_to_idx mapping")
+        mapped = node_to_idx[raw_frontier]
+        if (mapped < 0).any():
+            raise IndexError("frontier contains unmapped node")
+        frontier[:raw_frontier.numel()] = mapped + 1
+    return frontier
+
+
+@torch.no_grad()
+def evaluate_policy(cfg: RLConfig, ac: ActorCritic, device: torch.device) -> dict[str, float | int | str | bool | None]:
+    env = SCAEnv(cfg.aig, arisca=cfg.arisca, max_frontier=cfg.max_frontier, timeout=cfg.timeout)
+    try:
+        graph = meta_to_graph(env.circuit_meta)
+        node_to_idx = graph["node_to_idx"].long().to(device)
+        obs = env.observation
+        total_reward = 0.0
+        done = False
+        info = {}
+        eval_step = 0
+        max_poly_size = 0
+
+        while not done:
+            eval_step += 1
+            frontier = encode_frontier(obs, node_to_idx, device)
+            action, _, _, _ = ac(frontier.unsqueeze(0), deterministic=True)
+            obs, reward, done, _, info = env.step(int(action.item()))
+            total_reward += float(reward)
+            if info.get("poly_size") is not None:
+                max_poly_size = max(max_poly_size, int(info["poly_size"]))
+
+        returncode = info.get("returncode")
+        success = bool(done and returncode == 0)
+        return {
+            "reward": total_reward,
+            "success": success,
+            "done": done,
+            "steps": eval_step,
+            "max_poly_size": max_poly_size,
+            "returncode": returncode,
+            "termination_reason": info.get("termination_reason"),
+        }
+    finally:
+        env.close()
+
+
 def main() -> None:
     cfg = load_config()
     device = torch.device(
@@ -63,9 +113,12 @@ def main() -> None:
     )
     wandb.init(project=cfg.wandb_project, config=dataclasses.asdict(cfg))
 
-    env = SCAEnv(cfg.aig, arisca=cfg.arisca, max_frontier=cfg.max_frontier, timeout=cfg.timeout)
+    def make_env() -> SCAEnv:
+        return SCAEnv(cfg.aig, arisca=cfg.arisca, max_frontier=cfg.max_frontier, timeout=cfg.timeout)
+
+    envs = [make_env() for _ in range(cfg.ppo.num_envs)]
     try:
-        graph = meta_to_graph(env.circuit_meta)
+        graph = meta_to_graph(envs[0].circuit_meta)
         node_to_idx = graph["node_to_idx"].long().to(device)
 
         ckpt = Path(cfg.pretrain_ckpt)
@@ -81,76 +134,101 @@ def main() -> None:
             num_rounds=cfg.model.num_rounds,
             dropout=cfg.model.dropout,
         ).to(device)
-        buf = RolloutBuffer(cfg.ppo.num_steps, cfg.max_frontier, device=device)
+        buf = RolloutBuffer(cfg.ppo.num_steps, cfg.max_frontier, num_envs=cfg.ppo.num_envs, device=device)
         trainer = PPOTrainer(ac, cfg.ppo)
 
-        obs = env.observation
+        observations = [env.observation for env in envs]
         episodes = 0
-        pbar = tqdm(range(1, cfg.total_steps + 1), desc="train-rl", dynamic_ncols=True)
-        for step in pbar:
+        last_eval: dict[str, float | int | str | bool | None] = {}
+        next_log_step = cfg.log_interval
+        pbar = tqdm(total=cfg.total_steps, desc="train-rl", dynamic_ncols=True)
+        step = 0
+        while step < cfg.total_steps:
             stats = {}
-            frontier = torch.zeros(len(obs.frontier), dtype=torch.long, device=device)
-            raw_frontier = torch.tensor(obs.frontier[:obs.frontier_size], dtype=torch.long, device=device)
-            if raw_frontier.numel() and (raw_frontier.min() < 0 or raw_frontier.max() >= node_to_idx.numel()):
-                raise IndexError("frontier contains node outside node_to_idx mapping")
-            frontier[:raw_frontier.numel()] = node_to_idx[raw_frontier] + 1
-            with torch.no_grad():
-                action, log_prob, _, value = ac(frontier.unsqueeze(0))
+            rollout_reward = 0.0
+            rollout_dones = 0
+            rollout_frontier = 0
+            rollout_transitions = 0
 
-            next_obs, reward, done, _, _ = env.step(int(action.item()))
-            buf.push(frontier, action.squeeze(0), log_prob.squeeze(0), reward, done, value.squeeze(0))
+            for _ in range(cfg.ppo.num_steps):
+                if step >= cfg.total_steps:
+                    break
 
-            if done:
-                episodes += 1
-                last_frontier = torch.zeros(len(next_obs.frontier), dtype=torch.long, device=device)
-                raw_frontier = torch.tensor(next_obs.frontier[:next_obs.frontier_size], dtype=torch.long, device=device)
-                if raw_frontier.numel() and (raw_frontier.min() < 0 or raw_frontier.max() >= node_to_idx.numel()):
-                    raise IndexError("frontier contains node outside node_to_idx mapping")
-                last_frontier[:raw_frontier.numel()] = node_to_idx[raw_frontier] + 1
-                stats = trainer.update(buf, last_frontier)
-                buf.clear()
+                frontier = torch.stack([
+                    encode_frontier(obs, node_to_idx, device)
+                    for obs in observations
+                ])
+                with torch.no_grad():
+                    actions, log_probs, _, values = ac(frontier)
 
-                env.close()
-                env = SCAEnv(cfg.aig, arisca=cfg.arisca, max_frontier=cfg.max_frontier, timeout=cfg.timeout)
-                obs = env.observation
-                graph = meta_to_graph(env.circuit_meta)
-                node_to_idx = graph["node_to_idx"].long().to(device)
-            else:
-                obs = next_obs
+                rewards, dones = [], []
+                for env_i, env in enumerate(envs):
+                    next_obs, reward, done, _, _ = env.step(int(actions[env_i].item()))
+                    rewards.append(reward)
+                    dones.append(done)
+                    rollout_reward += float(reward)
+                    rollout_frontier += next_obs.frontier_size
+                    rollout_transitions += 1
 
-            if step % cfg.ppo.num_steps == 0 and len(buf) > 0:
-                last_frontier = torch.zeros(len(obs.frontier), dtype=torch.long, device=device)
-                raw_frontier = torch.tensor(obs.frontier[:obs.frontier_size], dtype=torch.long, device=device)
-                if raw_frontier.numel() and (raw_frontier.min() < 0 or raw_frontier.max() >= node_to_idx.numel()):
-                    raise IndexError("frontier contains node outside node_to_idx mapping")
-                last_frontier[:raw_frontier.numel()] = node_to_idx[raw_frontier] + 1
-                stats = trainer.update(buf, last_frontier)
-                buf.clear()
+                    if done:
+                        episodes += 1
+                        rollout_dones += 1
+                        env.close()
+                        envs[env_i] = make_env()
+                        observations[env_i] = envs[env_i].observation
+                    else:
+                        observations[env_i] = next_obs
 
-            if step % cfg.log_interval == 0 or stats:
-                log_data = {
-                    "step": step,
-                    "episodes": episodes,
-                    "reward": reward,
-                    "frontier_size": obs.frontier_size,
-                    "buffer_len": len(buf),
-                }
+                buf.push(frontier, actions, log_probs, rewards, dones, values)
+                step = min(step + cfg.ppo.num_envs, cfg.total_steps)
+                pbar.update(min(cfg.ppo.num_envs, cfg.total_steps - pbar.n))
+
+            last_frontier = torch.stack([
+                encode_frontier(obs, node_to_idx, device)
+                for obs in observations
+            ])
+            stats = trainer.update(buf, last_frontier)
+            buf.clear()
+
+            should_log = step >= next_log_step
+            if should_log or stats:
+                eval_metrics = None
+                if should_log:
+                    last_eval = evaluate_policy(cfg, ac, device)
+                    eval_metrics = last_eval
+                    while next_log_step <= step:
+                        next_log_step += cfg.log_interval
+                log_data = {"train/episodes": episodes}
                 if stats:
                     log_data.update({f"ppo/{k}": v for k, v in stats.items()})
-                wandb.log(log_data)
+                if eval_metrics:
+                    log_data.update({
+                        "eval/reward": eval_metrics["reward"],
+                        "eval/success": int(bool(eval_metrics["success"])),
+                        "eval/steps": eval_metrics["steps"],
+                        "eval/done": int(bool(eval_metrics["done"])),
+                        "eval/max_poly_size": eval_metrics["max_poly_size"],
+                    })
+                wandb.log(log_data, step=step)
 
-            if step % cfg.log_interval == 0:
+            if should_log:
+                denom = max(rollout_transitions, 1)
                 postfix = {
                     "episodes": episodes,
-                    "buf": len(buf),
-                    "reward": f"{reward:.3f}",
-                    "frontier": obs.frontier_size,
+                    "rollout_done": rollout_dones,
+                    "rollout_reward": f"{rollout_reward / denom:.3f}",
+                    "frontier": f"{rollout_frontier / denom:.1f}",
                 }
                 if stats:
                     postfix["loss"] = f"{stats.get('loss', float('nan')):.4f}"
+                if last_eval:
+                    postfix["eval_reward"] = f"{float(last_eval['reward']):.3f}"
+                    postfix["eval_success"] = int(bool(last_eval["success"]))
                 pbar.set_postfix(postfix)
+        pbar.close()
     finally:
-        env.close()
+        for env in envs:
+            env.close()
         wandb.finish()
 
 

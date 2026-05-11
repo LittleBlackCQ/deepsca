@@ -75,6 +75,7 @@ class ActorCritic(nn.Module):
         self,
         frontier: torch.Tensor,
         action: torch.Tensor | None = None,
+        deterministic: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """frontier: [B, max_frontier], padded with 0."""
         if frontier.dtype != torch.long:
@@ -96,7 +97,7 @@ class ActorCritic(nn.Module):
 
         dist = Categorical(logits=logits)
         if action is None:
-            action = dist.sample()
+            action = logits.argmax(dim=-1) if deterministic else dist.sample()
 
         value = self.critic(pooled).squeeze(-1)
         return action, dist.log_prob(action), dist.entropy(), value

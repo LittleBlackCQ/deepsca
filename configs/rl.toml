@@ -18,7 +18,8 @@ entropy_coef = 0.01
 max_grad_norm = 0.5
 num_epochs = 4
 batch_size = 64
-num_steps = 128
+num_steps = 32
+num_envs = 16
 
 [model]
 embed_dim = 128

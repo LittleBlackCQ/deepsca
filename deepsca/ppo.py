@@ -18,17 +18,26 @@ class PPOHparams:
     num_epochs: int = 4
     batch_size: int = 64
     num_steps: int = 128
+    num_envs: int = 1
 
 
 class RolloutBuffer:
-    def __init__(self, num_steps: int, max_frontier: int, device: torch.device | str = "cpu"):
+    def __init__(
+        self,
+        num_steps: int,
+        max_frontier: int,
+        num_envs: int = 1,
+        device: torch.device | str = "cpu",
+    ):
         self.device = torch.device(device)
-        self._frontier = torch.zeros(num_steps, max_frontier, dtype=torch.long, device=self.device)
-        self._actions = torch.zeros(num_steps, dtype=torch.long, device=self.device)
-        self._log_probs = torch.zeros(num_steps, device=self.device)
-        self._rewards = torch.zeros(num_steps, device=self.device)
-        self._dones = torch.zeros(num_steps, device=self.device)
-        self._values = torch.zeros(num_steps, device=self.device)
+        self.num_steps = num_steps
+        self.num_envs = num_envs
+        self._frontier = torch.zeros(num_steps, num_envs, max_frontier, dtype=torch.long, device=self.device)
+        self._actions = torch.zeros(num_steps, num_envs, dtype=torch.long, device=self.device)
+        self._log_probs = torch.zeros(num_steps, num_envs, device=self.device)
+        self._rewards = torch.zeros(num_steps, num_envs, device=self.device)
+        self._dones = torch.zeros(num_steps, num_envs, device=self.device)
+        self._values = torch.zeros(num_steps, num_envs, device=self.device)
         self.pos = 0
 
     def push(self, frontier, action, log_prob, reward, done, value) -> None:
@@ -38,8 +47,8 @@ class RolloutBuffer:
         self._frontier[i] = torch.as_tensor(frontier, dtype=torch.long, device=self.device)
         self._actions[i] = torch.as_tensor(action, dtype=torch.long, device=self.device)
         self._log_probs[i] = torch.as_tensor(log_prob, device=self.device).detach()
-        self._rewards[i] = float(reward)
-        self._dones[i] = float(done)
+        self._rewards[i] = torch.as_tensor(reward, device=self.device)
+        self._dones[i] = torch.as_tensor(done, device=self.device, dtype=torch.float)
         self._values[i] = torch.as_tensor(value, device=self.device).detach()
         self.pos = i + 1
 
@@ -58,15 +67,15 @@ class RolloutBuffer:
         self.pos = 0
 
     def __len__(self) -> int:
-        return self.pos
+        return self.pos * self.num_envs
 
 
 @torch.no_grad()
 def compute_gae(rewards, values, dones, last_value, gamma, gae_lambda):
     advantages = torch.zeros_like(rewards)
-    gae = rewards.new_tensor(0.0)
-    for t in reversed(range(len(rewards))):
-        next_val = values[t + 1] if t < len(rewards) - 1 else last_value
+    gae = torch.zeros_like(last_value)
+    for t in reversed(range(rewards.shape[0])):
+        next_val = values[t + 1] if t < rewards.shape[0] - 1 else last_value
         delta = rewards[t] + gamma * next_val * (1 - dones[t]) - values[t]
         gae = delta + gamma * gae_lambda * (1 - dones[t]) * gae
         advantages[t] = gae
@@ -98,12 +107,18 @@ class PPOTrainer:
         last_frontier = last_frontier.to(device)
 
         with torch.no_grad():
-            _, _, _, last_val = self.ac(last_frontier.unsqueeze(0))
+            _, _, _, last_val = self.ac(last_frontier)
             advantages, returns = compute_gae(
-                rewards, values, dones, last_val.squeeze(0), hp.gamma, hp.gae_lambda,
+                rewards, values, dones, last_val, hp.gamma, hp.gae_lambda,
             )
             if total > 1:
                 advantages = (advantages - advantages.mean()) / (advantages.std(unbiased=False) + 1e-8)
+
+        obs = obs.flatten(0, 1)
+        actions = actions.flatten()
+        old_log_probs = old_log_probs.flatten()
+        advantages = advantages.flatten()
+        returns = returns.flatten()
 
         stats: dict[str, float] = {}
         updates = 0
