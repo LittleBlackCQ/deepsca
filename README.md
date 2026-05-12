@@ -2,38 +2,93 @@
 
 Reinforcement learning for Symbolic Computer Algebra, built on arisca.
 
-## Install
+## Install uv
+
+```bash
+curl -LsSf https://astral.sh/uv/install.sh | sh
+```
+
+Or via pip:
+
+```bash
+pip install uv
+```
+
+Then install dependencies:
 
 ```bash
 uv sync
 ```
 
-## Environment
+## arisca
 
-```python
-from deepsca import SCAEnv
+DeepSCA relies on arisca's **interactive reduction mode**. Build arisca from source:
 
-with SCAEnv("examples/mul.aig", arisca="/path/to/arisca") as env:
-    print(env.circuit_meta)
-    obs = env.observation
-    done = False
-
-    while not done:
-        obs, reward, done, truncated, info = env.step(0)
+```bash
+git clone https://github.com/LittleBlackCQ/arisca.git /path/to/arisca
+cd /path/to/arisca
+git switch feature/deepsca
+cargo build --release
 ```
 
-`SCAEnv` wraps arisca's interactive reduction mode — arisca exposes circuit
-nodes for node picking, deepsca feeds actions back and collects observations.
+The binary will be at `/path/to/arisca/target/release/arisca`. Point the `arisca`
+config key in `configs/rl.toml` to this path.
 
-Terminal tool outcomes are folded back into the RL episode instead of crashing
-the training loop during `step()`:
+## Config
 
-- timeout: `done=True`, reward `-10.0`
-- arisca exits with non-zero return code: `done=True`, reward `-10.0`
-- arisca exits successfully with return code `0`: `done=True`, reward `+1.0`
+### Pretrain
 
-The returned `info` includes `termination_reason`, `returncode`, `stderr_path`,
-and `stdout_path` for debugging terminal episodes.
+`configs/pretrain.toml`:
+
+```toml
+data_dir = "data"                                # path to training data (AIG files)
+work_dir = "pretrain"                            # output directory for checkpoints & logs
+wandb_project = "deepsca-pretrain"               # wandb project name (set WANDB_MODE=disabled to skip)
+device = "auto"                                  # "auto", "cuda", or "cpu"
+load_workers = 1
+epochs = 100
+batch_size = 8
+lr = 1e-4
+dim_hidden = 128
+num_rounds = 2
+dropout = 0.1
+val_split = 0.1                                 # fraction of data held out for validation
+```
+
+### RL
+
+`configs/rl.toml`:
+
+```toml
+aig = "examples/mul.aig"              # input circuit (AIG file)
+arisca = "arisca"                       # arisca binary (interactive mode, see above)
+pretrain_ckpt = "pretrain/best.pt"      # pretrained encoder checkpoint
+max_frontier = 64
+total_steps = 10000
+log_interval = 100
+wandb_project = "deepsca-rl"
+device = "auto"
+timeout = 30.0                                  # seconds before episode is terminated
+
+[ppo]
+lr = 3e-4
+gamma = 0.99
+gae_lambda = 0.95
+clip_coef = 0.2
+value_coef = 0.5
+entropy_coef = 0.01
+max_grad_norm = 0.5
+num_epochs = 4
+batch_size = 64
+num_steps = 32
+num_envs = 16
+
+[model]
+embed_dim = 128
+num_heads = 4
+num_rounds = 2
+dropout = 0.1
+```
 
 ## Train
 
@@ -42,10 +97,17 @@ uv run pretrain-encoder --config configs/pretrain.toml
 uv run train-rl --config configs/rl.toml
 ```
 
-To disable wandb for a single run, set `WANDB_MODE=disabled` only on that
-command:
+To disable wandb for a single run:
 
 ```bash
 WANDB_MODE=disabled uv run train-rl --config configs/rl.toml
 WANDB_MODE=disabled uv run pretrain-encoder --config configs/pretrain.toml
+```
+
+## Test
+
+Run the env interactively:
+
+```bash
+AIG_PATH=examples/mul.aig ARISCA=arisca uv run pytest tests/test_env_run.py -vs
 ```
