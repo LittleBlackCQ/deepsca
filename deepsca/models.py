@@ -50,6 +50,8 @@ class ActorCritic(nn.Module):
         self.actor_ln = nn.LayerNorm(embed_dim)
         self.actor_query = nn.Linear(embed_dim, embed_dim)
 
+        self.critic_self_attn = nn.MultiheadAttention(embed_dim, num_heads, batch_first=True)
+        self.critic_ln = nn.LayerNorm(embed_dim)
         self.critic = nn.Sequential(
             self._ortho_init(nn.Linear(embed_dim, embed_dim)),
             nn.ReLU(),
@@ -84,20 +86,24 @@ class ActorCritic(nn.Module):
 
         node_emb = self.node_table[frontier.clamp(min=0, max=self.node_table.shape[0] - 1)]
 
+        n = mask.logical_not().sum(dim=1, keepdim=True).clamp(min=1).to(node_emb.dtype)
         valid = node_emb.masked_fill(mask.unsqueeze(-1), 0.0)
-        n = mask.logical_not().sum(dim=1, keepdim=True).clamp(min=1)
         pooled = valid.sum(dim=1) / n
 
-        ctx, _ = self.actor_self_attn(node_emb, node_emb, node_emb, key_padding_mask=mask)
-        ctx = self.actor_ln(ctx + node_emb)
+        actor_ctx, _ = self.actor_self_attn(node_emb, node_emb, node_emb, key_padding_mask=mask)
+        actor_ctx = self.actor_ln(actor_ctx + node_emb)
 
         query = self.actor_query(pooled).unsqueeze(-1)
-        logits = torch.bmm(ctx, query).squeeze(-1) / math.sqrt(self.embed_dim)
+        logits = torch.bmm(actor_ctx, query).squeeze(-1) / math.sqrt(self.embed_dim)
         logits = logits.masked_fill(mask, -1e9)
 
         dist = Categorical(logits=logits)
         if action is None:
             action = logits.argmax(dim=-1) if deterministic else dist.sample()
 
-        value = self.critic(pooled).squeeze(-1)
+        critic_ctx, _ = self.critic_self_attn(node_emb, node_emb, node_emb, key_padding_mask=mask)
+        critic_ctx = self.critic_ln(critic_ctx + node_emb)
+        critic_valid = critic_ctx.masked_fill(mask.unsqueeze(-1), 0.0)
+        critic_pooled = critic_valid.sum(dim=1) / n
+        value = self.critic(critic_pooled).squeeze(-1)
         return action, dist.log_prob(action), dist.entropy(), value
