@@ -1,0 +1,13 @@
+data_dir = "surrogate/data"
+pretrain_ckpt = "pretrain/best.pt"
+work_dir = "surrogate"
+wandb_project = "deepsca-surrogate"
+device = "auto"
+epochs = 50
+lr = 1e-4
+val_split = 0.1
+accum_steps = 4
+log_interval = 500
+dim_hidden = 128
+dim_mlp = 256
+dropout = 0.1
